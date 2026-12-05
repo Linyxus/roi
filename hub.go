@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,10 +22,11 @@ type Worker struct {
 	Progress *int   `json:"progress,omitempty"`
 }
 
-// Agent is one Claude Code or Codex session running in a Rex terminal pane.
+// Agent is one Claude Code, Codex or Antigravity session running in a Rex
+// terminal pane.
 type Agent struct {
 	ID           string   `json:"id"`
-	Kind         string   `json:"kind"` // claude | codex
+	Kind         string   `json:"kind"` // claude | codex | agy
 	Title        string   `json:"title"`
 	Project      string   `json:"project"`
 	Cwd          string   `json:"cwd"`
@@ -40,6 +42,7 @@ type Agent struct {
 	block string
 	pid   int
 	tr    *Transcript
+	msg   string // the agent's own status message
 }
 
 type Hub struct {
@@ -222,10 +225,14 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
 		kind = "claude"
 	case strings.Contains(app, "codex"):
 		kind = "codex"
+	case strings.Contains(app, "antigravity"):
+		kind = "agy"
 	case proc.Argv0 == "claude" || strings.Contains(proc.Path, "/claude/versions/"):
 		kind = "claude"
 	case strings.Contains(proc.Argv0, "codex") || strings.Contains(proc.Name, "codex"):
 		kind = "codex"
+	case proc.Name == "antigravity" || filepath.Base(proc.Argv0) == "agy":
+		kind = "agy"
 	}
 	// A shell that once ran an agent may keep its last status record. The
 	// pane counts as an agent when the foreground program is the agent, or
@@ -266,11 +273,12 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
 	}
 	n.Title = title
 
-	n.State, n.Need, n.Workers = "idle", "", nil
+	n.State, n.Need, n.Workers, n.msg = "idle", "", nil, ""
 	msg := ""
 	if root != nil {
 		n.Updated = root.UpdatedAt
 		msg = root.Msg
+		n.msg = msg
 		switch root.State {
 		case "working":
 			n.State = "working"
@@ -304,20 +312,30 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
 
 	// Find the transcript; a /clear or resume changes the file.
 	path := ""
-	if kind == "claude" {
-		path = claudeTranscriptPath(h.home, proc.PID)
+	if kind == "codex" {
+		path = codexTranscriptPath(h.home, proc.Cwd)
+	} else {
+		find := claudeTranscriptPath
+		if kind == "agy" {
+			find = agyTranscriptPath
+		}
+		path = find(h.home, proc.PID)
 		if path == "" { // started through a wrapper: the agent is a child
 			for _, c := range descendants(proc.PID) {
-				if path = claudeTranscriptPath(h.home, c); path != "" {
+				if path = find(h.home, c); path != "" {
 					break
 				}
 			}
 		}
-	} else {
-		path = codexTranscriptPath(h.home, proc.Cwd)
 	}
 	if path != "" && (n.tr == nil || n.tr.Path != path) {
 		n.tr = newTranscript(kind, path)
+	}
+	// Antigravity sets no terminal title, but it names its conversations.
+	if kind == "agy" && n.Title == n.Project && n.tr != nil {
+		if t := agyTitle(h.home, n.tr.Path); t != "" {
+			n.Title = t
+		}
 	}
 
 	switch n.State {
@@ -333,7 +351,7 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
 		n.Line = firstNonEmpty(msg, "Waiting for you")
 		if n.tr != nil {
 			n.tr.Update()
-			if p := n.tr.PendingTool(); p != nil {
+			if p := n.tr.PendingTool(msg); p != nil {
 				if len(p.Questions) > 0 {
 					n.Line = "Asks: " + p.Questions[0].Question
 					if n.Need == "" {
@@ -609,6 +627,44 @@ var optRe = regexp.MustCompile(`^[\s│|┃]*([❯>›▶➤●])?\s*(\d{1,2})[.
 // last run of lines numbered 1, 2, 3… near the bottom of the screen.
 var modeRe = regexp.MustCompile(`(bypass permissions|accept edits|plan mode|auto mode|manual mode) on\b`)
 
+// agyFooter reads the last line of Antigravity's screen, which always ends
+// with the permission mode (unless it is the default one), the model and
+// its reasoning effort: "? for shortcuts    plan · Gemini 4 Neon · medium".
+func agyFooter(screen string) (mode, model, effort string, ok bool) {
+	line := strings.TrimRight(screen, "\n ")
+	line = strings.TrimSpace(line[strings.LastIndexByte(line, '\n')+1:])
+	if cols := pickGapRe.Split(line, -1); len(cols) > 0 {
+		line = cols[len(cols)-1]
+	}
+	parts := strings.Split(line, " · ")
+	mode = "default"
+	if m, known := map[string]string{"auto": "auto", "plan": "plan", "accept-edits": "acceptEdits"}[parts[0]]; known {
+		mode, parts = m, parts[1:]
+		ok = true
+	}
+	if n := len(parts); n > 1 && slices.Contains([]string{"minimal", "low", "medium", "high", "xhigh", "max"}, parts[n-1]) {
+		effort, parts = parts[n-1], parts[:n-1]
+		ok = true
+	}
+	model = strings.Join(parts, " · ")
+	return mode, model, effort, ok && model != ""
+}
+
+// agyModes are the modes Antigravity's shift+tab steps through.
+var agyModes = []string{"default", "acceptEdits", "plan", "auto"}
+
+// modeOf reads an agent's permission mode off its screen, or returns ""
+// when the screen is not showing it.
+func modeOf(kind, screen string) string {
+	if kind == "agy" {
+		if mode, _, _, ok := agyFooter(screen); ok {
+			return mode
+		}
+		return ""
+	}
+	return screenMode(screen)
+}
+
 // screenMode reads Claude Code's permission mode off the footer of its
 // screen, or returns "" when the footer is not showing. The session file
 // records the mode only when a turn starts, so a switch shows here first.
@@ -660,6 +716,47 @@ func parseOptions(screen string) []PromptOption {
 	return best
 }
 
+var (
+	listHintRe = regexp.MustCompile(`↑/↓ Navigate`)
+	listRowRe  = regexp.MustCompile(`^(\s*(?:([>❯›])\s)?\s*)(\S.*?)\s*$`)
+)
+
+// parseCursorList finds choices that carry no numbers and are picked by
+// moving a cursor, as in Antigravity's "Do you trust this folder?": the
+// aligned rows just above the line of key hints. N counts them from 1.
+func parseCursorList(screen string) []PromptOption {
+	lines := strings.Split(lastLines(screen, 45), "\n")
+	at := -1
+	for i, ln := range lines {
+		if listHintRe.MatchString(ln) {
+			at = i
+		}
+	}
+	for at--; at >= 0 && strings.TrimSpace(lines[at]) == ""; at-- {
+	}
+	var rows []PromptOption
+	col, cursors := -1, 0
+	for ; at >= 0; at-- {
+		m := listRowRe.FindStringSubmatch(lines[at])
+		if m == nil || (col >= 0 && len([]rune(m[1])) != col) {
+			break
+		}
+		col = len([]rune(m[1]))
+		if m[2] != "" {
+			cursors++
+		}
+		rows = append(rows, PromptOption{Label: m[3], Selected: m[2] != ""})
+	}
+	if len(rows) < 2 || len(rows) > 9 || cursors != 1 {
+		return nil
+	}
+	slices.Reverse(rows)
+	for i := range rows {
+		rows[i].N = i + 1
+	}
+	return rows
+}
+
 // BuildPrompt describes what a blocked agent is asking, combining the
 // pending tool call from its transcript with the choices on its screen.
 func (h *Hub) BuildPrompt(a Agent) *Prompt {
@@ -668,10 +765,12 @@ func (h *Hub) BuildPrompt(a Agent) *Prompt {
 		p.Kind = a.Need
 	}
 	if screen, err := h.rex.screenText(a.Session, a.block, 45); err == nil {
-		p.Options = parseOptions(screen)
+		if p.Options = parseOptions(screen); p.Options == nil {
+			p.Options = parseCursorList(screen)
+		}
 	}
 	if a.tr != nil {
-		if t := a.tr.PendingTool(); t != nil {
+		if t := a.tr.PendingTool(a.msg); t != nil {
 			if len(t.Questions) > 0 {
 				p.Kind = "question"
 				q := matchQuestion(t.Questions, p.Options)

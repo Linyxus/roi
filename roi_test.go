@@ -65,7 +65,7 @@ func TestClaudeTranscript(t *testing.T) {
 	if mode != "plan" {
 		t.Errorf("mode = %q", mode)
 	}
-	pt := tr.PendingTool()
+	pt := tr.PendingTool("")
 	if pt == nil || pt.Name != "AskUserQuestion" || len(pt.Questions) != 1 || pt.Questions[0].Options[1].Description != "second" {
 		t.Errorf("pending = %+v", pt)
 	}
@@ -113,6 +113,118 @@ func TestCodexTranscript(t *testing.T) {
 	}
 	if items[2].Summary != "git status" || !items[2].Pending || items[3].Kind != "note" || items[4].Text != "All set." {
 		t.Errorf("items[2..4] = %+v", items[2:])
+	}
+}
+
+func TestAgyTranscript(t *testing.T) {
+	p := writeLines(t,
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"t0","content":"<USER_REQUEST>\nfix it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: now.\n</ADDITIONAL_METADATA>"}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-medium","thinking":"hm","tool_calls":[{"name":"run_command","args":{"CommandLine":"date","WaitMsBeforeAsync":5000,"toolSummary":"Run date"}},{"name":"read_file","args":{"Path":"/p/note.txt"}}]}`,
+		`{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created At: a\nCompleted At: b\nCommand exited with code 0.\n\nCommand output:\nSat"}`,
+		`{"step_index":3,"source":"MODEL","type":"VIEW_FILE","status":"ERROR","content":"Created At: a\nCompleted At: b\nEncountered error in step execution: nope"}`,
+		`{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"Reminder: work efficiently."}`,
+		`{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-medium","content":"On it.","tool_calls":[{"name":"update_steps","args":{"steps":[{"status":"done","title":"Look"},{"status":"in_progress","title":"Edit the note"}]}},{"name":"edit_file","args":{"Path":"/p/note.txt","Target":"a\nhello\nz","Replacement":"a\nhowdy\nthere\nz"}},{"name":"run_command","args":{"CommandLine":"make test"}}]}`,
+		`{"step_index":6,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created At: a\nCompleted At: b\nok"}`,
+	)
+	tr := newTranscript("agy", p)
+	tr.Update()
+	items, plan, _, _, _ := tr.Snapshot(100)
+	if len(items) != 7 {
+		t.Fatalf("items = %+v", items)
+	}
+	if items[0].Kind != "user" || items[0].Text != "fix it" {
+		t.Errorf("user = %+v", items[0])
+	}
+	if it := items[1]; it.Name != "Bash" || it.Summary != "date" || it.Input != "date" || it.Pending || !strings.HasPrefix(it.Output, "Command exited") {
+		t.Errorf("command = %+v", it)
+	}
+	if it := items[2]; it.Name != "Read" || it.Summary != "/p/note.txt" || !it.Error || it.Pending {
+		t.Errorf("read = %+v", it)
+	}
+	if items[3].Kind != "assistant" || items[3].Text != "On it." {
+		t.Errorf("assistant = %+v", items[3])
+	}
+	if it := items[4]; it.Name != "Steps" || it.Summary != "Edit the note" || it.Pending || it.Output != "ok" {
+		t.Errorf("steps = %+v", it)
+	}
+	if len(plan) != 2 || plan[0].Status != "completed" || plan[1].Text != "Edit the note" {
+		t.Errorf("plan = %+v", plan)
+	}
+	d := items[5].Diff
+	if d == nil || d.File != "/p/note.txt" || d.Added != 2 || d.Removed != 1 || strings.Join(d.Lines, "|") != "-hello|+howdy|+there" || !items[5].Pending {
+		t.Errorf("edit = %+v, diff %+v", items[5], d)
+	}
+	if id, effort := tr.Model(); id != "gemini-4-neon" || effort != "medium" || modelName(id) != "Gemini 4 Neon" {
+		t.Errorf("model = %q %q", id, effort)
+	}
+	// Two calls wait; the agent's message names the one it is asking about.
+	if pt := tr.PendingTool("Approve Bash: make test"); pt == nil || pt.Summary != "make test" {
+		t.Errorf("pending by hint = %+v", pt)
+	}
+	if pt := tr.PendingTool(""); pt == nil || pt.Name != "Edit" {
+		t.Errorf("pending = %+v", pt)
+	}
+	// A new turn means whatever was still waiting was cancelled.
+	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(`{"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nstop\n</USER_REQUEST>"}` + "\n")
+	f.Close()
+	tr.Update()
+	items, _, _, _, _ = tr.Snapshot(100)
+	if len(items) != 8 || items[5].Pending || items[6].Pending || items[7].Text != "stop" || tr.PendingTool("") != nil {
+		t.Errorf("after a new turn: %+v", items[5:])
+	}
+}
+
+func TestAgyLocate(t *testing.T) {
+	home := t.TempDir()
+	dir := agyDir(home)
+	conv := "1924ef04-8d75-49bb-80ad-93988cd106e0"
+	old := "a9931e98-b6f7-42eb-bd12-13f7c38d9bf5"
+	logs := filepath.Join(dir, "brain", conv, ".system_generated", "logs")
+	for _, d := range []string{filepath.Join(dir, "log"), filepath.Join(dir, "annotations"), logs} {
+		os.MkdirAll(d, 0o700)
+	}
+	write := func(p, s string) { os.WriteFile(p, []byte(s), 0o600) }
+	write(filepath.Join(dir, "log", "cli-20261205_200604.log"), "I1205 server.go:2994] Starting language server process with pid 4242\nI1205 x] Streaming conversation "+old+"\n")
+	write(filepath.Join(dir, "log", "cli-20261205_221303.log"), "I1205 server.go:2994] Starting language server process with pid 4242\nI1205 x] Created conversation "+old+" (backend=B)\nI1205 x] Streaming conversation "+conv+"\nI1205 x] Streaming conversation "+old)
+	write(filepath.Join(dir, "annotations", conv+".pbtxt"), `title:"Saying \"Yo\" In One Word"`)
+	if got := agyTranscriptPath(home, 4242); got != "" {
+		t.Errorf("no transcript yet, got %q", got)
+	}
+	want := filepath.Join(logs, "transcript_full.jsonl")
+	write(want, "")
+	// The newer log wins a reused pid, and its unfinished last line waits.
+	if got := agyTranscriptPath(home, 4242); got != want {
+		t.Errorf("agyTranscriptPath = %q, want %q", got, want)
+	}
+	if got := agyTranscriptPath(home, 7); got != "" {
+		t.Errorf("unknown pid: %q", got)
+	}
+	if got := agyTitle(home, want); got != `Saying "Yo" In One Word` {
+		t.Errorf("agyTitle = %q", got)
+	}
+}
+
+func TestAgyFooter(t *testing.T) {
+	type foot struct {
+		mode, model, effort string
+		ok                  bool
+	}
+	for line, want := range map[string]foot{
+		"? for shortcuts                       plan · Gemini 4 Neon · medium":  {"plan", "Gemini 4 Neon", "medium", true},
+		"? for shortcuts                              Gemini 4 Neon · medium":  {"default", "Gemini 4 Neon", "medium", true},
+		"esc to cancel                 accept-edits · Gemini 4 Carbon · high":  {"acceptEdits", "Gemini 4 Carbon", "high", true},
+		"                                      auto · Claude Opus 5.5 · xhigh": {"auto", "Claude Opus 5.5", "xhigh", true},
+		"? for shortcuts                                 auto · Orchestrator":  {"auto", "Orchestrator", "", true},
+		"  4. No, cancel": {"default", "4. No, cancel", "", false},
+	} {
+		mode, model, effort, ok := agyFooter("> hi\n────\n" + line + "\n")
+		if got := (foot{mode, model, effort, ok}); got != want {
+			t.Errorf("agyFooter(%q) = %+v, want %+v", line, got, want)
+		}
+	}
+	if got := modeOf("agy", "some output\n  4. No, cancel"); got != "" {
+		t.Errorf("modeOf without a footer = %q", got)
 	}
 }
 
@@ -174,6 +286,26 @@ func TestParseOptions(t *testing.T) {
 	}
 	if got := parseOptions("1. only one item"); got != nil {
 		t.Errorf("a single numbered line is not a prompt: %+v", got)
+	}
+}
+
+func TestParseCursorList(t *testing.T) {
+	trust := "Do you trust the contents of this project?\n\nAntigravity CLI requires permission to read, edit, and execute files here.\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm\n      auto · Gemini 4 Neon · medium"
+	got := parseCursorList(trust)
+	if len(got) != 2 || got[0].Label != "Yes, I trust this folder" || !got[0].Selected || got[0].N != 1 || got[1].Label != "No, exit" || got[1].Selected {
+		t.Errorf("trust = %+v", got)
+	}
+	if got := parseCursorList(strings.Replace(strings.Replace(trust, "> Yes", "  Yes", 1), "  No, exit", "> No, exit", 1)); len(got) != 2 || !got[1].Selected {
+		t.Errorf("cursor on the second row = %+v", got)
+	}
+	for _, screen := range []string{
+		"some output\n> a prompt\n? for shortcuts",
+		"  one\n  two\n\n  ↑/↓ Navigate", // no cursor
+		"text\n\n> only\n\n  ↑/↓ Navigate",
+	} {
+		if got := parseCursorList(screen); got != nil {
+			t.Errorf("parseCursorList(%q) = %+v", screen, got)
+		}
 	}
 }
 
@@ -295,7 +427,7 @@ func TestConfig(t *testing.T) {
 		t.Errorf("defaults: %+v, %v", c, err)
 	}
 	os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"launch":{"claude":["x","y"]},"hostname":"desk"}`), 0o600)
-	if c, err := loadConfig(dir); err != nil || c.Hostname != "desk" || len(c.Launch["claude"]) != 2 || c.Launch["codex"][0] != "codex" {
+	if c, err := loadConfig(dir); err != nil || c.Hostname != "desk" || len(c.Launch["claude"]) != 2 || c.Launch["codex"][0] != "codex" || c.Launch["agy"][0] != "agy" {
 		t.Errorf("file: %+v, %v", c, err)
 	}
 	os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"launch":`), 0o600)

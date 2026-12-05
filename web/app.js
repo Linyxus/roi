@@ -91,7 +91,9 @@ function since(iso) {
   if (s < 86400) return Math.floor(s / 3600) + ' h';
   return Math.floor(s / 86400) + ' d';
 }
-const kindName =(k) => (k === 'codex' ? 'Codex' : 'Claude');
+const kindName = (k) => (k === 'codex' ? 'Codex' : k === 'agy' ? 'Antigravity' : 'Claude');
+const toolName = (k) => (k === 'codex' ? 'Codex' : k === 'agy' ? 'Antigravity' : 'Claude Code');
+const hasModes = (k) => k === 'claude' || k === 'agy';
 const stateName = { need: 'Waiting on you', done: 'Finished', working: 'Working', idle: 'Idle' };
 const modeOrder = ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'];
 const modeName = { default: 'Ask first', acceptEdits: 'Auto-accept edits', plan: 'Plan mode', bypassPermissions: 'Bypass permissions', auto: 'Auto mode' };
@@ -504,7 +506,7 @@ function renderInbox(first) {
     + [...projects].sort((x, y) => y[1] - x[1] || String(x[0]).localeCompare(y[0])).map(([p, n]) => `<button class="chip hue ${S.filter === p ? 'on' : ''}" data-key="c:${esc(p)}" style="--h:${hueOf(p)}" data-act="filter" data-v="${esc(p)}"><span class="dot"></span>${esc(p)} <i>${n}</i></button>`).join('');
   let rows;
   if (!S.loaded) rows = '<div class="empty">Connecting to your Mac…</div>';
-  else if (!list.length) rows = '<div class="empty"><b>No agents running</b>Start one with the plus button, or open Claude Code or Codex in a Rex pane.</div>';
+  else if (!list.length) rows = '<div class="empty"><b>No agents running</b>Start one with the plus button, or open Claude Code, Codex or Antigravity in a Rex pane.</div>';
   else {
     rows = [['need', 'Needs you'], ['done', 'Finished'], ['working', 'Working'], ['idle', 'Idle']].map(([st, name]) => {
       const xs = list.filter((a) => a.state === st);
@@ -647,7 +649,7 @@ function dockHTML(d) {
   const a = d.agent, o = d.o || {};
   const modes = d.modes?.length ? modeOrder.filter((m) => d.modes.includes(m)) : modeOrder;
   // A mode or model you just chose shows at once and shimmers until the Mac agrees.
-  const mode = a.kind === 'claude' && d.mode ? `<button class="key mode" data-act="mode-menu" aria-haspopup="menu" aria-expanded="${S.modeMenu}"><span class="clip1 ${o.mode ? 'shim' : ''}">${esc(modeName[d.mode] || d.mode)}</span>${I.pick}</button>` : '';
+  const mode = hasModes(a.kind) && d.mode ? `<button class="key mode" data-act="mode-menu" aria-haspopup="menu" aria-expanded="${S.modeMenu}"><span class="clip1 ${o.mode ? 'shim' : ''}">${esc(modeName[d.mode] || d.mode)}</span>${I.pick}</button>` : '';
   const menu = mode && S.modeMenu ? `<button class="shade" data-key="shade" data-act="mode-close" aria-label="Close"></button><div class="menu" data-key="menu" role="menu"><div class="label">Permission mode</div>${modes.map((m) => `<button class="mi ${m === d.mode ? 'on' : ''}" role="menuitemradio" aria-checked="${m === d.mode}" data-act="mode-set" data-v="${m}"><span class="grow">${modeName[m]}</span>${m === d.mode ? I.check : ''}</button>`).join('')}</div>` : '';
   if (a.state === 'need' && d.prompt) {
     const p = d.prompt;
@@ -666,7 +668,11 @@ function dockHTML(d) {
     ? `<div class="keys" data-key="keys"><button class="key stop" data-act="key" data-keys="escape">${I.stop}Stop</button><button class="key" data-act="key" data-keys="ctrl+c">⌃C</button>${mode}</div>`
     : S.showKeys ? `<div class="keys" data-key="keys">${[['esc', 'escape'], ['⌃C', 'ctrl+c'], ['↑', 'up'], ['↓', 'down'], ['⏎', 'enter']].map(([l, k]) => `<button class="key grow" data-act="key" data-keys="${k}">${l}</button>`).join('')}</div>` : '';
   // While idle, the model and the permission mode sit above the reply field.
-  const model = `<button class="key model" data-act="model-open" aria-haspopup="dialog" aria-label="Model${d.model ? ': ' + esc(d.model.name) : ''}. Tap to change.">${I.chip}<span class="clip1 grow ${o.model ? 'shim' : ''}">${d.model ? `<b>${esc(d.model.name)}</b>${d.model.effort ? ' · ' + esc(d.model.effort) : ''}` : 'Model'}</span>${I.pick}</button>`;
+  // A model roi cannot switch is shown, not offered.
+  const modelText = d.model ? `<b>${esc(d.model.name)}</b>${d.model.effort ? ' · ' + esc(d.model.effort) : ''}` : 'Model';
+  const model = d.model?.fixed
+    ? `<div class="key model" aria-label="Model: ${esc(d.model.name)}">${I.chip}<span class="clip1 grow">${modelText}</span></div>`
+    : `<button class="key model" data-act="model-open" aria-haspopup="dialog" aria-label="Model${d.model ? ': ' + esc(d.model.name) : ''}. Tap to change.">${I.chip}<span class="clip1 grow ${o.model ? 'shim' : ''}">${modelText}</span>${I.pick}</button>`;
   const ctl = working ? '' : `<div class="keys ctl" data-key="ctl">${model}${mode}</div>`;
   return `${menu}${ctl}${keys}<div class="field" data-key="field"><textarea rows="1" placeholder="${working ? 'Steer it. Read at the next step' : 'Reply'}" data-role="send"></textarea>${working ? '' : `<button class="iconbtn" data-key="kb" data-act="keys" aria-label="Keys" style="color:var(--ink2);width:40px">${I.keys}</button>`}<button class="send" data-key="send" data-act="send" aria-label="Send">${I.send}</button></div>`;
 }
@@ -706,7 +712,7 @@ function renderSession(fresh, quiet) {
   const steps = d ? d.items.filter((it) => it.kind === 'tool').length : 0;
   const right = !d ? '' : a.state === 'need' && d.prompt?.kind ? d.prompt.kind
     : a.state === 'working' ? (steps ? `${steps}${st.from > 0 ? '+' : ''} step${steps > 1 ? 's' : ''}` : '')
-    : a.kind === 'claude' && d.mode ? (modeName[d.mode] || d.mode).toLowerCase() : '';
+    : hasModes(a.kind) && d.mode ? (modeName[d.mode] || d.mode).toLowerCase() : '';
   const when = a.updated ? since(a.updated) : '';
   const label = d?.o.label || `${stateName[a.state] || ''}${when ? ' · ' + when : ''}`;
   put(q('status'), `<span class="st ${a.state}">${a.state === 'working' ? '<i class="spin"></i>' : '<i class="dot"></i>'}<b data-fx>${esc(label)}</b></span><span class="grow"></span><span class="rt mono" data-fx>${esc(right)}</span>`);
@@ -801,7 +807,7 @@ function renderSheet() {
   if (!el) return;
   const m = S.sheet;
   if (!m) { el.innerHTML = ''; el.dataset.step = ''; return; }
-  const tool = (sess(S.view.id).agent?.kind || 'claude') === 'codex' ? 'Codex' : 'Claude Code';
+  const tool = toolName(sess(S.view.id).agent?.kind || 'claude');
   const second = m.step === 'efforts';
   const tag = (r) => (r.current ? '<i class="tag on">Current</i>' : r.default ? '<i class="tag">Default</i>' : '');
   const skel = Array.from({ length: 4 }, (_, i) => `<div class="mrow sk-row"><span class="grow"><i class="sk" style="width:${[34, 26, 30, 24][i]}%;height:16px"></i>${second ? '' : `<i class="sk" style="width:${[72, 64, 58, 66][i]}%;height:12px;margin-top:8px"></i>`}</span></div>`).join('');
@@ -937,7 +943,7 @@ function termKey(key) {
 
 // ---------- new agent ----------
 async function openNew() {
-  if (!S.form) S.form = { kind: 'claude', prompt: '', cwd: '', browse: null, projects: [], kinds: ['claude', 'codex'], busy: false };
+  if (!S.form) S.form = { kind: 'claude', prompt: '', cwd: '', browse: null, projects: [], kinds: ['claude', 'codex', 'agy'], busy: false };
   renderNew();
   try {
     const j = await api('/api/projects');
@@ -969,7 +975,7 @@ function renderNew() {
     <div class="view newview ${f.cwd ? 'hue' : ''}" style="--h:${hueOf(f.projects.find((p) => p.cwd === f.cwd)?.name || name(f.cwd || ''))}">
       <div class="sheet-h"><h2>New agent</h2><button class="iconbtn" data-act="home" aria-label="Close">${I.x}</button></div>
       <div class="sheet"><div class="scroll"><div class="form">
-        <div class="seg">${f.kinds.map((k) => `<button class="${f.kind === k ? 'on' : ''}" data-act="kind" data-v="${esc(k)}">${k === 'claude' ? 'Claude Code' : k === 'codex' ? 'Codex' : esc(k)}</button>`).join('')}</div>
+        <div class="seg">${f.kinds.map((k) => `<button class="${f.kind === k ? 'on' : ''}" data-act="kind" data-v="${esc(k)}">${k === 'claude' || k === 'codex' || k === 'agy' ? toolName(k) : esc(k)}</button>`).join('')}</div>
         <div><div class="label">What should it do</div><textarea class="area" placeholder="Describe the task. Leave empty to start a blank session.">${esc(f.prompt)}</textarea></div>
         <div>${where}</div>
       </div></div></div>

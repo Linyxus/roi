@@ -38,7 +38,7 @@ type Config struct {
 // loadConfig reads config.json. A missing file is not an error; a file that
 // does not parse is reported and the defaults are used.
 func loadConfig(dir string) (Config, error) {
-	c := Config{Launch: map[string][]string{"claude": {"claude"}, "codex": {"codex"}}, PushContact: "mailto:roi@example.com", Hostname: "roi"}
+	c := Config{Launch: map[string][]string{"claude": {"claude"}, "codex": {"codex"}, "agy": {"agy"}}, PushContact: "mailto:roi@example.com", Hostname: "roi"}
 	b, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if err != nil {
 		return c, nil
@@ -278,14 +278,15 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, map[string]bool{"ok": true})
 	}))
 
-	// Claude Code only has a key that steps to the next mode, so choosing a
-	// mode means pressing it until the screen shows the one asked for.
+	// Claude Code and Antigravity only have a key that steps to the next
+	// mode, so choosing a mode means pressing it until the screen shows the
+	// one asked for.
 	mux.HandleFunc("POST /api/agents/{id}/mode", agent(func(w http.ResponseWriter, r *http.Request, a Agent) {
 		var b struct {
 			Mode string `json:"mode"`
 		}
 		known := []string{"default", "acceptEdits", "plan", "auto", "bypassPermissions"}
-		if err := readBody(r, &b); err != nil || !slices.Contains(known, b.Mode) || a.Kind != "claude" {
+		if err := readBody(r, &b); err != nil || !slices.Contains(known, b.Mode) || (a.Kind != "claude" && a.Kind != "agy") {
 			fail(w, 400, errors.New("no such mode"))
 			return
 		}
@@ -296,7 +297,7 @@ func (s *Server) Handler() http.Handler {
 			if err != nil {
 				return ""
 			}
-			return screenMode(screen)
+			return modeOf(a.Kind, screen)
 		}
 		cur := read()
 		if cur == "" {
@@ -378,7 +379,7 @@ func (s *Server) Handler() http.Handler {
 		var err error
 		switch {
 		case b.Option >= 1 && b.Option <= 9:
-			err = s.rex.keys(a.Session, a.block, itoa(b.Option))
+			err = s.choose(a, b.Option)
 		case strings.TrimSpace(b.Text) != "":
 			if err = s.rex.keys(a.Session, a.block, "escape"); err == nil {
 				time.Sleep(600 * time.Millisecond)
@@ -539,12 +540,18 @@ func (s *Server) detail(a Agent, q detailReq) (map[string]any, string) {
 	if a.State == "need" {
 		out["prompt"] = s.hub.BuildPrompt(a)
 	}
-	if a.Kind == "claude" {
+	var footModel map[string]any
+	if a.Kind == "claude" || a.Kind == "agy" {
 		// The screen has the mode as it is now; a prompt can cover the
 		// footer, so the last one read is kept.
 		if screen, err := s.rex.screenText(a.Session, a.block, 6); err == nil {
-			if m := screenMode(screen); m != "" {
+			if m := modeOf(a.Kind, screen); m != "" {
 				s.modes.Store(a.ID, m)
+			}
+			if a.Kind == "agy" {
+				if _, model, effort, ok := agyFooter(screen); ok {
+					footModel = map[string]any{"name": model, "effort": effort}
+				}
 			}
 		}
 		if m, ok := s.modes.Load(a.ID); ok {
@@ -552,10 +559,19 @@ func (s *Server) detail(a Agent, q detailReq) (map[string]any, string) {
 		}
 		if c, ok := s.cycles.Load(a.ID); ok {
 			out["modes"] = c
+		} else if a.Kind == "agy" {
+			out["modes"] = agyModes
 		}
 	}
-	if m := s.currentModel(a); m != nil {
+	if footModel != nil {
+		out["model"] = footModel
+	} else if m := s.currentModel(a); m != nil {
 		out["model"] = m
+	}
+	// Antigravity's /model saves the pick as the default for every later
+	// session, and has no way to set it for one, so roi only shows it.
+	if m, ok := out["model"].(map[string]any); ok && a.Kind == "agy" {
+		m["fixed"] = true
 	}
 	if a.State == "done" && !a.Unread {
 		a.State = "idle"
@@ -641,6 +657,34 @@ func (g *gzipWriter) close() {
 	}
 }
 
+// choose picks option n of the prompt on the agent's screen: by its number,
+// or by walking the cursor there when the choices carry no numbers.
+func (s *Server) choose(a Agent, n int) error {
+	screen, err := s.rex.screenText(a.Session, a.block, 45)
+	if err != nil || parseOptions(screen) != nil {
+		return s.rex.keys(a.Session, a.block, itoa(n))
+	}
+	list := parseCursorList(screen)
+	if list == nil {
+		return s.rex.keys(a.Session, a.block, itoa(n))
+	}
+	if n > len(list) {
+		return errors.New("the agent is no longer offering that choice")
+	}
+	var keys []string
+	for _, o := range list {
+		if o.Selected {
+			for i := o.N; i < n; i++ {
+				keys = append(keys, "down")
+			}
+			for i := o.N; i > n; i-- {
+				keys = append(keys, "up")
+			}
+		}
+	}
+	return s.rex.keys(a.Session, a.block, append(keys, "enter")...)
+}
+
 // submit pastes text into the agent's input and presses Return.
 func (s *Server) submit(a Agent, text string) error {
 	if err := s.rex.paste(a.Session, a.block, strings.TrimRight(text, "\n")); err != nil {
@@ -665,6 +709,9 @@ func (s *Server) spawn(kind, cwd, prompt string) (string, error) {
 	}
 	cmd := append([]string{}, launch...)
 	if p := strings.TrimSpace(prompt); p != "" {
+		if kind == "agy" { // a bare argument is not a prompt to Antigravity
+			cmd = append(cmd, "--prompt-interactive")
+		}
 		cmd = append(cmd, p)
 	}
 	name := filepath.Base(cwd)

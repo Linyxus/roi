@@ -128,7 +128,8 @@ func (v *pickerView) row(n int) (PickRow, bool) {
 }
 
 // modelName turns a model id from a session file into a display name:
-// "provider/claude-fable-5-2" becomes "Fable 5.2", "gpt-6.1-sol" "GPT-6.1-Sol".
+// "provider/claude-fable-5-2" becomes "Fable 5.2", "gpt-6.1-sol" "GPT-6.1-Sol",
+// "gemini-4-neon" "Gemini 4 Neon".
 func modelName(id string) string {
 	id = id[strings.LastIndex(id, "/")+1:]
 	if id == "" || strings.HasPrefix(id, "<") {
@@ -154,6 +155,9 @@ func modelName(id string) string {
 	}
 	for i, p := range parts {
 		parts[i] = title(p)
+	}
+	if strings.HasPrefix(id, "gemini-") {
+		return strings.Join(parts, " ")
 	}
 	return strings.Join(parts, "-")
 }
@@ -482,6 +486,8 @@ func sinceCommand(screen string) string {
 
 var errSavedDefault = errors.New("Codex applied this model at once, as its default for new sessions too. To undo that, pick your usual model in Codex's own /model list")
 
+var errAgyModel = errors.New("Antigravity saves a model picked in a running session as the default for new sessions too, so roi does not switch it. Use /model in its terminal")
+
 // ---- what roi knows about an agent's model ----
 
 type modelState struct {
@@ -501,20 +507,20 @@ func (s *Server) modelState(id string) modelState {
 
 // currentModel is the model to show for an agent: a switch made here, until
 // the session file reports a different model than it did at that moment.
-func (s *Server) currentModel(a Agent) map[string]string {
+func (s *Server) currentModel(a Agent) map[string]any {
 	trID, trEffort := "", ""
 	if a.tr != nil {
 		trID, trEffort = a.tr.Model()
 	}
 	st := s.modelState(a.ID)
 	if st.name != "" && st.trID == trID {
-		return map[string]string{"name": st.name, "effort": strings.ToLower(st.effort)}
+		return map[string]any{"name": st.name, "effort": strings.ToLower(st.effort)}
 	}
 	if st.name != "" && modelName(trID) == st.name {
-		return map[string]string{"name": st.name, "effort": strings.ToLower(firstNonEmpty(trEffort, st.effort))}
+		return map[string]any{"name": st.name, "effort": strings.ToLower(firstNonEmpty(trEffort, st.effort))}
 	}
 	if n := modelName(trID); n != "" {
-		return map[string]string{"name": n, "effort": trEffort}
+		return map[string]any{"name": n, "effort": trEffort}
 	}
 	return nil
 }
@@ -522,6 +528,10 @@ func (s *Server) currentModel(a Agent) map[string]string {
 func (s *Server) modelRoutes(mux *http.ServeMux, agent func(func(http.ResponseWriter, *http.Request, Agent)) http.HandlerFunc) {
 	// ready checks the agent can take a /model command right now.
 	ready := func(w http.ResponseWriter, a Agent) bool {
+		if a.Kind == "agy" {
+			fail(w, 409, errAgyModel)
+			return false
+		}
 		if a.State == "working" || a.State == "need" {
 			fail(w, 409, errors.New("the model can be changed once the agent is idle"))
 			return false

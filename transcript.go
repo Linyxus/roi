@@ -8,14 +8,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
 
 // A transcript is the structured conversation read from an agent's own
-// session file: Claude Code's JSONL under ~/.claude/projects, or a Codex
-// rollout under ~/.codex/sessions. It is read incrementally.
+// session file: Claude Code's JSONL under ~/.claude/projects, a Codex
+// rollout under ~/.codex/sessions, or Antigravity's step log under
+// ~/.gemini/antigravity-cli/brain. It is read incrementally.
 
 type Diff struct {
 	File    string   `json:"file"`
@@ -67,7 +70,7 @@ type Item struct {
 type Transcript struct {
 	mu        sync.Mutex
 	Path      string
-	Kind      string // claude | codex
+	Kind      string // claude | codex | agy
 	offset    int64
 	items     []Item
 	byID      map[string]int
@@ -77,7 +80,8 @@ type Transcript struct {
 	effort    string // its reasoning effort, where the file records one
 	truncated bool
 	rev       int
-	epoch     int // counts the times the file was replaced and read afresh
+	epoch     int   // counts the times the file was replaced and read afresh
+	waiting   []int // agy: tool calls with no result yet, oldest first
 }
 
 const (
@@ -106,6 +110,7 @@ func (t *Transcript) Update() {
 	}
 	if st.Size() < t.offset { // file was replaced
 		t.offset, t.items, t.byID, t.plan, t.truncated = 0, nil, map[string]int{}, nil, false
+		t.waiting = nil
 		t.epoch++
 	}
 	if st.Size() == t.offset {
@@ -136,9 +141,12 @@ func (t *Transcript) Update() {
 		if len(line) == 0 {
 			continue
 		}
-		if t.Kind == "codex" {
+		switch t.Kind {
+		case "codex":
 			t.codexLine(line)
-		} else {
+		case "agy":
+			t.agyLine(line)
+		default:
 			t.claudeLine(line)
 		}
 	}
@@ -279,10 +287,23 @@ func (t *Transcript) LastAssistant() string {
 	return ""
 }
 
-// PendingTool returns the most recent tool call that has no result yet.
-func (t *Transcript) PendingTool() *Item {
+// PendingTool returns the tool call a blocked agent is asking about: the
+// most recent one that has no result yet. Antigravity runs a step's calls
+// side by side and may be asking about any of them, so there hint, the
+// agent's own word on what it wants approved, picks the call it names.
+func (t *Transcript) PendingTool(hint string) *Item {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if len(t.waiting) > 0 {
+		for _, i := range t.waiting {
+			if s := t.items[i].Summary; s != "" && strings.Contains(hint, s) {
+				it := t.items[i]
+				return &it
+			}
+		}
+		it := t.items[t.waiting[0]]
+		return &it
+	}
 	for i := len(t.items) - 1; i >= 0 && i >= len(t.items)-12; i-- {
 		if t.items[i].Kind == "tool" && t.items[i].Pending {
 			it := t.items[i]
@@ -503,7 +524,6 @@ func patchDiff(raw json.RawMessage) *Diff {
 	if json.Unmarshal(raw, &v) != nil || v.FilePath == "" {
 		return nil
 	}
-	d := &Diff{File: v.FilePath}
 	var all []string
 	for i, h := range v.StructuredPatch {
 		if i > 0 {
@@ -516,9 +536,15 @@ func patchDiff(raw json.RawMessage) *Diff {
 			all = append(all, "+"+ln)
 		}
 	}
+	return newDiff(v.FilePath, all)
+}
+
+// newDiff makes a Diff of unified-diff lines, counted and cut to size.
+func newDiff(file string, all []string) *Diff {
 	if len(all) == 0 {
 		return nil
 	}
+	d := &Diff{File: file}
 	for _, ln := range all {
 		if strings.HasPrefix(ln, "+") {
 			d.Added++
@@ -713,6 +739,178 @@ func (t *Transcript) codexLine(line []byte) {
 	}
 }
 
+// ---- Antigravity ----
+
+// Antigravity's log has one line per finished step. A model step lists its
+// tool calls, and each call's result follows as a step of its own, in the
+// same order; nothing but that order ties a result to its call.
+
+var (
+	agyRequestRe = regexp.MustCompile(`(?s)<USER_REQUEST>\n?(.*?)\n?</USER_REQUEST>`)
+	agyStampRe   = regexp.MustCompile(`^(?:(?:Created|Completed) At: [^\n]*\n?)+`)
+	agyEffortRe  = regexp.MustCompile(`^(.+)-(minimal|low|medium|high|xhigh|max)$`)
+)
+
+func (t *Transcript) agyLine(line []byte) {
+	var l struct {
+		Type      string          `json:"type"`
+		Source    string          `json:"source"`
+		Status    string          `json:"status"`
+		CreatedAt string          `json:"created_at"`
+		Content   json.RawMessage `json:"content"`
+		Model     string          `json:"model"`
+		ToolCalls []struct {
+			Name string         `json:"name"`
+			Args map[string]any `json:"args"`
+		} `json:"tool_calls"`
+	}
+	if json.Unmarshal(line, &l) != nil {
+		return
+	}
+	content := blockText(l.Content)
+	// A call still waiting when the turn moves on was cancelled.
+	settle := func() {
+		for _, i := range t.waiting {
+			t.items[i].Pending = false
+			t.touch(i)
+		}
+		t.waiting = nil
+	}
+	switch {
+	case l.Type == "USER_INPUT":
+		settle()
+		s := strings.TrimSpace(content)
+		if m := agyRequestRe.FindStringSubmatch(content); m != nil {
+			s = strings.TrimSpace(m[1])
+		} else if tagStartRe.MatchString(s) {
+			return
+		}
+		if s != "" {
+			t.add(Item{Kind: "user", Text: s, TS: l.CreatedAt})
+		}
+	case l.Type == "PLANNER_RESPONSE":
+		settle()
+		if l.Model != "" {
+			id, effort := l.Model, ""
+			if m := agyEffortRe.FindStringSubmatch(id); m != nil {
+				id, effort = m[1], m[2]
+			}
+			if id != t.model || effort != t.effort {
+				t.model, t.effort = id, effort
+				t.rev++
+			}
+		}
+		if s := strings.TrimSpace(content); s != "" {
+			t.add(Item{Kind: "assistant", Text: s, TS: l.CreatedAt})
+		}
+		for _, c := range l.ToolCalls {
+			it := Item{Kind: "tool", TS: l.CreatedAt, Pending: true}
+			it.Name, it.Summary, it.Input, it.Diff = agyTool(c.Name, c.Args)
+			if c.Name == "update_steps" {
+				steps, _ := c.Args["steps"].([]any)
+				t.plan = t.plan[:0]
+				for _, x := range steps {
+					if m, ok := x.(map[string]any); ok {
+						status := str(m, "status")
+						if status == "done" {
+							status = "completed"
+						}
+						t.plan = append(t.plan, Todo{str(m, "title"), status})
+					}
+				}
+			}
+			t.add(it)
+			t.waiting = append(t.waiting, len(t.items)-1)
+		}
+	case l.Type == "CHECKPOINT":
+		t.add(Item{Kind: "note", Text: "Conversation compacted", TS: l.CreatedAt})
+	case l.Source == "MODEL" && len(t.waiting) > 0:
+		i := t.waiting[0]
+		t.waiting = t.waiting[1:]
+		it := &t.items[i]
+		it.Pending = false
+		it.Error = l.Status == "ERROR" || l.Status == "INVALID"
+		it.Output = clip(strings.TrimSpace(agyStampRe.ReplaceAllString(content, "")), maxOutput)
+		t.touch(i)
+	}
+}
+
+// agyTool describes one Antigravity tool call under the name the phone
+// knows that kind of step by.
+func agyTool(name string, in map[string]any) (display, summary, input string, diff *Diff) {
+	path := str(in, "Path", "AbsolutePath", "TargetFile", "DirectoryPath", "SearchPath")
+	display, summary = name, path
+	switch name {
+	case "run_command":
+		display, summary = "Bash", str(in, "CommandLine")
+		input = summary
+	case "read_file", "view_file":
+		display = "Read"
+	case "edit_file":
+		display = "Edit"
+		diff = textDiff(path, str(in, "Target"), str(in, "Replacement"))
+	case "replace_file_content", "multi_replace_file_content":
+		display = "Edit"
+	case "write_file", "write_to_file":
+		display = "Write"
+		diff = textDiff(path, "", str(in, "Content", "CodeContent"))
+	case "list_dir":
+		display = "List"
+	case "grep_search":
+		display, summary = "Grep", str(in, "Query")
+	case "search_web":
+		display, summary = "WebSearch", str(in, "query")
+	case "update_steps":
+		display, summary = "Steps", ""
+		if steps, ok := in["steps"].([]any); ok {
+			for _, x := range steps {
+				if m, ok := x.(map[string]any); ok && (summary == "" || str(m, "status") == "in_progress") {
+					summary = str(m, "title")
+				}
+			}
+		}
+	default:
+		summary = firstNonEmpty(str(in, "toolSummary", "CommandLine", "Description", "Reason", "query", "Query", "Url"), path)
+	}
+	summary = clip(strings.Join(strings.Fields(summary), " "), 300)
+	if input == "" {
+		shown := map[string]any{}
+		for k, v := range in {
+			if k != "toolSummary" && k != "toolAction" {
+				shown[k] = v
+			}
+		}
+		input = prettyInput(shown)
+	}
+	return display, summary, clip(input, maxInput), diff
+}
+
+// textDiff shows old text giving way to new, without the lines that open
+// and close both.
+func textDiff(file, old, new string) *Diff {
+	split := func(s string) []string {
+		if s == "" {
+			return nil
+		}
+		return strings.Split(strings.TrimRight(s, "\n"), "\n")
+	}
+	a, b := split(old), split(new)
+	for len(a) > 0 && len(b) > 0 && a[0] == b[0] {
+		a, b = a[1:], b[1:]
+	}
+	for len(a) > 0 && len(b) > 0 && a[len(a)-1] == b[len(b)-1] {
+		a, b = a[:len(a)-1], b[:len(b)-1]
+	}
+	var all []string
+	for _, ln := range a {
+		all = append(all, "-"+ln)
+	}
+	for _, ln := range b {
+		all = append(all, "+"+ln)
+	}
+	return newDiff(file, all)
+}
+
 // ---- locating transcripts ----
 
 // claudeTranscriptPath maps a Claude Code process to its session file.
@@ -801,4 +999,114 @@ func codexCwd(path string) string {
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// Antigravity keeps no record of which process holds which conversation,
+// but each process writes a log of its own that starts with its pid and
+// names every conversation it opens.
+var (
+	agyPidRe  = regexp.MustCompile(`process with pid (\d+)`)
+	agyConvRe = regexp.MustCompile(`(?:Streaming|Created) conversation ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})`)
+	agyMu     sync.Mutex
+	agyLogs   = map[string]*agyLog{} // log path -> what has been read of it
+)
+
+type agyLog struct {
+	pid    int
+	offset int64
+	conv   string // the conversation opened last
+}
+
+func agyDir(home string) string { return filepath.Join(home, ".gemini", "antigravity-cli") }
+
+// agyConversation returns the id of the conversation process pid has open.
+func agyConversation(home string, pid int) string {
+	names, _ := filepath.Glob(filepath.Join(agyDir(home), "log", "cli-*.log"))
+	sort.Sort(sort.Reverse(sort.StringSlice(names))) // named by start time: newest first
+	agyMu.Lock()
+	defer agyMu.Unlock()
+	for p := range agyLogs {
+		if _, found := slices.BinarySearchFunc(names, p, func(a, b string) int { return strings.Compare(b, a) }); !found {
+			delete(agyLogs, p)
+		}
+	}
+	for _, p := range names {
+		lg := agyLogs[p]
+		if lg == nil {
+			lg = &agyLog{}
+			agyLogs[p] = lg
+		}
+		lg.read(p)
+		if lg.pid == pid { // a pid used twice belongs to the newer log
+			return lg.conv
+		}
+	}
+	return ""
+}
+
+// read takes in the whole lines added to the log since the last call.
+func (lg *agyLog) read(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || st.Size() <= lg.offset {
+		return
+	}
+	if _, err := f.Seek(lg.offset, io.SeekStart); err != nil {
+		return
+	}
+	r := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		if lg.offset == 0 {
+			if m := agyPidRe.FindSubmatch(line); m != nil {
+				lg.pid, _ = strconv.Atoi(string(m[1]))
+			}
+		}
+		lg.offset += int64(len(line))
+		if m := agyConvRe.FindSubmatch(line); m != nil {
+			lg.conv = string(m[1])
+		}
+	}
+}
+
+// agyTranscriptPath maps an Antigravity process to its conversation's log.
+func agyTranscriptPath(home string, pid int) string {
+	conv := agyConversation(home, pid)
+	if conv == "" {
+		return ""
+	}
+	p := filepath.Join(agyDir(home), "brain", conv, ".system_generated", "logs", "transcript_full.jsonl")
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
+}
+
+var agyTitleRe = regexp.MustCompile(`(?m)^title:\s*"((?:[^"\\]|\\.)*)"`)
+
+// agyTitle is the name Antigravity gave the conversation behind a transcript.
+func agyTitle(home, transcript string) string {
+	rel, err := filepath.Rel(filepath.Join(agyDir(home), "brain"), transcript)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return ""
+	}
+	conv, _, _ := strings.Cut(rel, string(filepath.Separator))
+	b, err := os.ReadFile(filepath.Join(agyDir(home), "annotations", conv+".pbtxt"))
+	if err != nil {
+		return ""
+	}
+	m := agyTitleRe.FindSubmatch(b)
+	if m == nil {
+		return ""
+	}
+	if s, err := strconv.Unquote(`"` + string(m[1]) + `"`); err == nil {
+		return s
+	}
+	return string(m[1])
 }

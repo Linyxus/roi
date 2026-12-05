@@ -1,7 +1,7 @@
 # roi
 
-A phone cockpit for the Claude Code and Codex sessions running in your Rex
-terminal panes. One Go binary on the Mac serves a web app on your tailnet
+A phone cockpit for the Claude Code, Codex and Antigravity (`agy`) sessions
+running in your Rex terminal panes. One Go binary on the Mac serves a web app on your tailnet
 through an embedded Tailscale node; nothing is public and system Tailscale
 stays off.
 
@@ -78,7 +78,10 @@ directory, which gives a second, separate roi for testing.
 - **Model and mode**: change an idle agent's model and reasoning effort, or
   its permission mode. roi drives the agent's own `/model` list and applies
   the choice to that session only, so your default model is never changed.
-- **New agent**: start Claude Code or Codex in a folder, with a first prompt.
+  Antigravity can only save a pick as the default for new sessions, so roi
+  shows its model and effort and leaves switching to its terminal.
+- **New agent**: start Claude Code, Codex or Antigravity in a folder, with a
+  first prompt.
 - **Notifications**: Web Push when an agent needs you, and 30 seconds after
   one finishes. On iPhone this needs roi added to the Home Screen.
 
@@ -90,13 +93,14 @@ directory, which gives a second, separate roi for testing.
 {
   "launch": {
     "claude": ["claude", "--permission-mode", "acceptEdits"],
-    "codex": ["fish", "-c", "my-codex $argv"]
+    "codex": ["fish", "-c", "my-codex $argv"],
+    "agy": ["agy", "--dangerously-skip-permissions"]
   }
 }
 ```
 
 `hostname` (default `roi`) names the tailnet device. `launch` is the command that starts each kind of agent; the first prompt is
-appended as one argument. Rex `exec`s the command, so a shell function or
+appended as one argument (for `agy`, after `--prompt-interactive`). Rex `exec`s the command, so a shell function or
 alias has to be wrapped in a shell, as the second line does. State (Tailscale identity, push
 keys, read markers) lives in the same directory.
 
@@ -111,7 +115,7 @@ keys, read markers) lives in the same directory.
 | `doctor.go` | `roi doctor` |
 | `rex.go` | calls to the Rex server through the `rex` CLI |
 | `hub.go` | agent list, status tracking, prompt parsing |
-| `transcript.go` | Claude Code and Codex session-file readers |
+| `transcript.go` | Claude Code, Codex and Antigravity session-file readers |
 | `api.go` | HTTP API and spawning |
 | `push.go` | Web Push |
 | `web/` | the app: plain HTML, CSS and JS, embedded in the binary |
