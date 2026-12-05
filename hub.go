@@ -81,6 +81,12 @@ func (h *Hub) Run(ctx context.Context) {
 	go func() {
 		for ctx.Err() == nil {
 			err := h.rex.events(ctx, func(session, block, name string) {
+				// Every rex command roi runs is itself a client that joins
+				// and leaves. Refreshing on those would run more commands,
+				// which would raise more of them, without end.
+				if strings.HasPrefix(name, "client_") {
+					return
+				}
 				select {
 				case h.dirty <- dirtyReq{session, block}:
 				default:
