@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // A transcript is the structured conversation read from an agent's own
@@ -932,68 +935,109 @@ func claudeTranscriptPath(home string, pid int) string {
 	return m[0]
 }
 
-var (
-	codexMetaMu sync.Mutex
-	codexMeta   = map[string]string{} // rollout path -> cwd
-)
-
-// codexTranscriptPath picks the most recently written rollout for a directory.
-func codexTranscriptPath(home, cwd string) string {
-	files, _ := filepath.Glob(filepath.Join(home, ".codex", "sessions", "*", "*", "*", "rollout-*.jsonl"))
-	type fi struct {
-		path string
-		mod  int64
+// Codex keeps its rollout open for writing. The session picker can also
+// have other conversations open for reading.
+func codexOpenFiles() map[int][]string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "lsof", "-nP", "-c", "codex", "-Fpfan0").Output()
+	if err != nil {
+		return nil
 	}
-	var list []fi
-	for _, p := range files {
-		if st, err := os.Stat(p); err == nil {
-			list = append(list, fi{p, st.ModTime().UnixNano()})
-		}
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].mod > list[j].mod })
-	if len(list) > 60 {
-		list = list[:60]
-	}
-	codexMetaMu.Lock()
-	defer codexMetaMu.Unlock()
-	for _, f := range list {
-		c, ok := codexMeta[f.path]
-		if !ok {
-			c = codexCwd(f.path)
-			codexMeta[f.path] = c
-		}
-		if c == cwd {
-			return f.path
-		}
-	}
-	return ""
+	return codexWriters(out)
 }
 
-func codexCwd(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
+// lsof -F0 separates fields with NUL and records with NUL followed by LF.
+// A p record identifies the process that owns the following file records.
+func codexWriters(out []byte) map[int][]string {
+	files := map[int][]string{}
+	pid := 0
+	for record := range strings.SplitSeq(string(out), "\x00\n") {
+		if p, ok := strings.CutPrefix(record, "p"); ok {
+			pid = atoi(p, 0)
+			continue
+		}
+		var path string
+		writable := false
+		for field := range strings.SplitSeq(record, "\x00") {
+			switch {
+			case field == "aw" || field == "au": // write-only or read/write
+				writable = true
+			case strings.HasPrefix(field, "n"):
+				path = field[1:]
+			}
+		}
+		if pid > 0 && writable && strings.HasSuffix(path, ".jsonl") {
+			files[pid] = append(files[pid], path)
+		}
+	}
+	return files
+}
+
+// Rex may report a launcher (bun, node or a shell) as the foreground
+// process. Only consider rollouts owned by that pane's process tree.
+func (s processSnapshot) codexTranscriptPath(home string, pid int) string {
+	sessions, err := filepath.EvalSymlinks(filepath.Join(home, ".codex", "sessions"))
+	if err != nil || pid <= 0 {
 		return ""
 	}
+	files := s.codexFiles()
+	if len(files) == 0 {
+		return ""
+	}
+	var found string
+	for _, owner := range append([]int{pid}, s.descendants(pid)...) {
+		for _, path := range files[owner] {
+			rel, ok := strings.CutPrefix(path, sessions+"/")
+			if !ok || path == found {
+				continue
+			}
+			if match, _ := filepath.Match("*/*/*/rollout-*.jsonl", rel); !match || !codexMainThread(path) {
+				continue
+			}
+			if found != "" {
+				return "" // multiple main threads: no safe way to choose
+			}
+			found = path
+		}
+	}
+	return found
+}
+
+// One Codex process can also be writing several subagent rollouts.
+func codexMainThread(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
 	defer f.Close()
-	r := bufio.NewReaderSize(f, 1<<20)
-	for i := 0; i < 5; i++ {
+	// As in older rollouts, allow a few records before session_meta.
+	r := bufio.NewReaderSize(io.LimitReader(f, 1<<20), 32<<10)
+	for range 5 {
 		line, err := r.ReadBytes('\n')
-		if len(line) > 0 {
-			var l struct {
-				Type    string `json:"type"`
-				Payload struct {
-					Cwd string `json:"cwd"`
-				} `json:"payload"`
+		var header struct {
+			Type    string `json:"type"`
+			Payload *struct {
+				Source         any    `json:"source"`
+				ThreadSource   string `json:"thread_source"`
+				ParentThreadID string `json:"parent_thread_id"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &header) == nil && header.Type == "session_meta" {
+			m := header.Payload
+			if m == nil || m.ParentThreadID != "" || m.ThreadSource == "subagent" {
+				return false
 			}
-			if json.Unmarshal(line, &l) == nil && l.Type == "session_meta" {
-				return l.Payload.Cwd
-			}
+			// A subagent source can be {"subagent":{"thread_spawn":...}}.
+			source, _ := m.Source.(map[string]any)
+			_, subagent := source["subagent"]
+			return !subagent && m.Source != "subagent"
 		}
 		if err != nil {
 			break
 		}
 	}
-	return ""
+	return false
 }
 
 func itoa(n int) string {

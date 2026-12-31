@@ -99,8 +99,8 @@ func TestCodexTranscript(t *testing.T) {
 		`{"type":"event_msg","payload":{"type":"turn_aborted"}}`,
 		`{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All set."}]}}`,
 	)
-	if got := codexCwd(p); got != "/proj" {
-		t.Errorf("codexCwd = %q", got)
+	if !codexMainThread(p) {
+		t.Error("did not recognize a Codex rollout without source fields")
 	}
 	tr := newTranscript("codex", p)
 	tr.Update()
@@ -114,6 +114,78 @@ func TestCodexTranscript(t *testing.T) {
 	if items[2].Summary != "git status" || !items[2].Pending || items[3].Kind != "note" || items[4].Text != "All set." {
 		t.Errorf("items[2..4] = %+v", items[2:])
 	}
+}
+
+func TestCodexPaneTranscripts(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := filepath.Join(home, ".codex", "sessions", "2026", "12", "31")
+	if err := os.MkdirAll(sessions, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rollout := func(name, source string) string {
+		path := filepath.Join(sessions, "rollout-"+name+".jsonl")
+		write(path, `{"type":"session_meta","payload":{"cwd":"/shared","source":`+source+`}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"`+name+`"}]}}
+`)
+		return path
+	}
+	alpha := rollout("alpha", `"cli"`)
+	beta := rollout("beta", `"cli"`)
+	child := rollout("child", `{"subagent":{"thread_spawn":{}}}`)
+
+	// The first pane runs Codex under a launcher, the second directly.
+	rex := filepath.Join(home, "rex")
+	write(rex, `#!/bin/sh
+case "$*" in
+  *process*alpha*) echo '{"foreground":{"pid":100,"name":"bun","cwd":"/shared"}}' ;;
+  *process*beta*)  echo '{"foreground":{"pid":200,"name":"codex","cwd":"/shared"}}' ;;
+  *program_status*) echo '{"records":[{"effective_app":"codex","state":"idle"}]}' ;;
+  *title*) echo '{"title":"codex"}' ;;
+esac
+`)
+	fd := func(access, path string) string { return "f7\x00a" + access + "\x00n" + path + "\x00\n" }
+	snapshot := func(alphaFiles string) processSnapshot {
+		listing := "p101\x00\n" + alphaFiles + "p200\x00\n" + fd("w", beta)
+		return processSnapshot{
+			children:   func() map[int][]int { return map[int][]int{100: {101}} },
+			codexFiles: func() map[int][]string { return codexWriters([]byte(listing)) },
+		}
+	}
+	h := newHub(&Rex{bin: rex}, home, home)
+	check := func(procs processSnapshot, id, path, line string) {
+		t.Helper()
+		if !h.refreshBlock("session", "", "block:"+id, procs) {
+			t.Fatalf("missing pane %s", id)
+		}
+		a, _ := h.Get(id)
+		if a.tr.pathOrEmpty() != path || a.Line != line {
+			t.Errorf("pane %s: got %q %q, want %q %q", id, a.tr.pathOrEmpty(), a.Line, path, line)
+		}
+	}
+	procs := snapshot(fd("r", beta) + fd("u", child) + fd("u", alpha))
+	check(procs, "alpha", alpha, "alpha")
+	check(procs, "beta", beta, "beta")
+
+	// A new thread can have no file yet, or an unfinished header. Its
+	// previous transcript must disappear even if the launcher keeps its PID.
+	check(snapshot(fd("u", child)), "alpha", "", "Idle")
+	resumed := filepath.Join(sessions, "rollout-resumed.jsonl")
+	write(resumed, `{"type":"session_meta","payload":`)
+	procs = snapshot(fd("u", resumed))
+	check(procs, "alpha", "", "Idle")
+	rollout("resumed", `"cli"`)
+	check(procs, "alpha", resumed, "resumed")
+	check(procs, "beta", beta, "beta")
+	check(snapshot(fd("u", alpha)+fd("u", resumed)), "alpha", "", "Idle")
 }
 
 func TestAgyTranscript(t *testing.T) {

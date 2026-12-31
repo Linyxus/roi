@@ -144,8 +144,9 @@ func (h *Hub) Run(ctx context.Context) {
 				h.touch("")
 				continue
 			}
+			procs := newProcessSnapshot()
 			for b, s := range blocks {
-				h.refreshBlock(s, "", b)
+				h.refreshBlock(s, "", b, procs)
 				h.touch(agentID(b))
 			}
 			h.broadcast()
@@ -160,6 +161,7 @@ func (h *Hub) refreshAll() {
 		return
 	}
 	live := map[string]bool{}
+	procs := newProcessSnapshot()
 	var lmu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
@@ -176,7 +178,7 @@ func (h *Hub) refreshAll() {
 			sem <- struct{}{}
 			go func(s rexSession, b rexBlock) {
 				defer func() { <-sem; wg.Done() }()
-				if h.refreshBlock(s.ID, s.Label, b.ID) {
+				if h.refreshBlock(s.ID, s.Label, b.ID, procs) {
 					lmu.Lock()
 					live[agentID(b.ID)] = true
 					lmu.Unlock()
@@ -200,7 +202,7 @@ var shellTitle = regexp.MustCompile(`^\S+ [~/]\S*$`)
 var titleJunk = regexp.MustCompile(`^[^\p{L}\p{N}]+`)
 
 // refreshBlock re-reads one pane. It reports whether the pane holds an agent.
-func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
+func (h *Hub) refreshBlock(session, sessionLabel, block string, procs processSnapshot) bool {
 	id := agentID(block)
 	proc, perr := h.rex.process(session, block)
 	recs, _ := h.rex.status(session, block)
@@ -243,7 +245,7 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
 		live = true
 	}
 	if !live && root != nil && root.Owner != nil && root.Owner.PID == proc.PID {
-		live = len(descendants(proc.PID)) > 0
+		live = len(procs.descendants(proc.PID)) > 0
 	}
 	if perr != nil || kind == "" || !live {
 		h.mu.Lock()
@@ -313,7 +315,7 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
 	// Find the transcript; a /clear or resume changes the file.
 	path := ""
 	if kind == "codex" {
-		path = codexTranscriptPath(h.home, proc.Cwd)
+		path = procs.codexTranscriptPath(h.home, proc.PID)
 	} else {
 		find := claudeTranscriptPath
 		if kind == "agy" {
@@ -321,14 +323,17 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
 		}
 		path = find(h.home, proc.PID)
 		if path == "" { // started through a wrapper: the agent is a child
-			for _, c := range descendants(proc.PID) {
+			for _, c := range procs.descendants(proc.PID) {
 				if path = find(h.home, c); path != "" {
 					break
 				}
 			}
 		}
 	}
-	if path != "" && (n.tr == nil || n.tr.Path != path) {
+	if path == "" && (kind == "codex" || kind != prev.Kind || proc.PID != prev.pid) {
+		// A reused pane or a fresh Codex thread can have no file yet.
+		n.tr = nil
+	} else if path != "" && (n.tr == nil || n.tr.Path != path) {
 		n.tr = newTranscript(kind, path)
 	}
 	// Antigravity sets no terminal title, but it names its conversations.
@@ -414,8 +419,21 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string) bool {
 	return true
 }
 
-// descendants lists the processes started, directly or not, by pid.
-func descendants(pid int) []int {
+// The panes in one refresh share the cost of ps and lsof. Run each only
+// if needed, and take a new snapshot on the next batch of Rex events.
+type processSnapshot struct {
+	children   func() map[int][]int
+	codexFiles func() map[int][]string
+}
+
+func newProcessSnapshot() processSnapshot {
+	return processSnapshot{
+		children:   sync.OnceValue(processChildren),
+		codexFiles: sync.OnceValue(codexOpenFiles),
+	}
+}
+
+func processChildren() map[int][]int {
 	out, err := exec.Command("ps", "-axo", "pid=,ppid=").Output()
 	if err != nil {
 		return nil
@@ -423,10 +441,19 @@ func descendants(pid int) []int {
 	kids := map[int][]int{}
 	for _, ln := range strings.Split(string(out), "\n") {
 		var p, pp int
-		if n, _ := fmt.Sscan(ln, &p, &pp); n == 2 {
+		if n, _ := fmt.Sscan(ln, &p, &pp); n == 2 && p > 0 {
 			kids[pp] = append(kids[pp], p)
 		}
 	}
+	return kids
+}
+
+// descendants lists the processes started, directly or not, by pid.
+func (s processSnapshot) descendants(pid int) []int {
+	if pid <= 0 {
+		return nil
+	}
+	kids := s.children()
 	var all []int
 	for q := []int{pid}; len(q) > 0; q = q[1:] {
 		all = append(all, kids[q[0]]...)
