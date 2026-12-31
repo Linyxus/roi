@@ -163,7 +163,7 @@ esac
 	h := newHub(&Rex{bin: rex}, home, home)
 	check := func(procs processSnapshot, id, path, line string) {
 		t.Helper()
-		if !h.refreshBlock("session", "", "block:"+id, procs) {
+		if !h.refreshBlock(rexSession{ID: "session"}, rexBlock{ID: "block:" + id}, procs) {
 			t.Fatalf("missing pane %s", id)
 		}
 		a, _ := h.Get(id)
@@ -186,6 +186,57 @@ esac
 	check(procs, "alpha", resumed, "resumed")
 	check(procs, "beta", beta, "beta")
 	check(snapshot(fd("u", alpha)+fd("u", resumed)), "alpha", "", "Idle")
+}
+
+func TestAgentTabNames(t *testing.T) {
+	dir := t.TempDir()
+	rex := filepath.Join(dir, "rex")
+	// Two panes in the same tab. Only the second has a conversation title.
+	script := `#!/bin/sh
+case "$*" in
+  *session.list*) echo '{"sessions":[{"session_id":"s","label":"Work"}]}' ;;
+  *session.view*) printf '{"windows":[{"window_id":"window:01234567-89ab-cdef-0123-456789abcdef","label":"%s","layers":[{"blocks":[
+    {"block_id":"block:one","creator_name":"com.superlogical.terminal"},
+    {"block_id":"block:two","creator_name":"com.superlogical.terminal"}
+  ]}]}]}' "$ROI_TEST_TAB" ;;
+  *process*) echo '{"foreground":{"name":"codex","pid":100,"cwd":"/work/app"}}' ;;
+  *program_status*) echo '{"records":[]}' ;;
+  *title*block:one*) echo '{"title":"codex ~/work/app"}' ;;
+  *title*block:two*) echo '{"title":"✳ Fix login"}' ;;
+esac
+`
+	if err := os.WriteFile(rex, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := newHub(&Rex{bin: rex}, dir, dir)
+	check := func(id, want string) {
+		t.Helper()
+		a, ok := h.Get(id)
+		if !ok || a.Title != want || a.Project != "app" || a.SessionLabel != "Work" {
+			t.Fatalf("pane %s: got title %q, project %q, session %q, want %q, app, Work", id, a.Title, a.Project, a.SessionLabel, want)
+		}
+	}
+	t.Setenv("ROI_TEST_TAB", "Release")
+	h.refreshAll()
+	check("one", "Release")
+	check("two", "Release · Fix login")
+	// Status events carry just the IDs. Keep the tab name across updates.
+	h.refreshBlock(rexSession{ID: "s"}, rexBlock{ID: "block:two"}, newProcessSnapshot())
+	check("two", "Release · Fix login")
+
+	for _, tc := range []struct{ tab, one, two string }{
+		{"🚀 Ship", "🚀 Ship", "🚀 Ship · Fix login"},
+		{"Fix login", "Fix login", "Fix login"},
+		{"app", "app", "Fix login"},
+		{"Window 12345678", "Window 12345678", "Window 12345678 · Fix login"},
+		{"Window 89abcdef", "app", "Fix login"},
+		{"", "app", "Fix login"},
+	} {
+		t.Setenv("ROI_TEST_TAB", tc.tab)
+		h.refreshAll()
+		check("one", tc.one)
+		check("two", tc.two)
+	}
 }
 
 func TestAgyTranscript(t *testing.T) {

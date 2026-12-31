@@ -40,6 +40,7 @@ type Agent struct {
 	Workers      []Worker `json:"workers,omitempty"`
 
 	block string
+	tab   string // custom Rex tab name from the last session view
 	pid   int
 	tr    *Transcript
 	msg   string // the agent's own status message
@@ -146,7 +147,7 @@ func (h *Hub) Run(ctx context.Context) {
 			}
 			procs := newProcessSnapshot()
 			for b, s := range blocks {
-				h.refreshBlock(s, "", b, procs)
+				h.refreshBlock(rexSession{ID: s}, rexBlock{ID: b}, procs)
 				h.touch(agentID(b))
 			}
 			h.broadcast()
@@ -178,7 +179,7 @@ func (h *Hub) refreshAll() {
 			sem <- struct{}{}
 			go func(s rexSession, b rexBlock) {
 				defer func() { <-sem; wg.Done() }()
-				if h.refreshBlock(s.ID, s.Label, b.ID, procs) {
+				if h.refreshBlock(s, b, procs) {
 					lmu.Lock()
 					live[agentID(b.ID)] = true
 					lmu.Unlock()
@@ -201,8 +202,22 @@ var shellTitle = regexp.MustCompile(`^\S+ [~/]\S*$`)
 
 var titleJunk = regexp.MustCompile(`^[^\p{L}\p{N}]+`)
 
+// Keep a distinct conversation title so panes sharing a tab can still be
+// told apart. The project is already shown separately, and roi uses it as
+// the tab label when it launches an agent in an existing Rex session.
+func agentTitle(tab, title, project string) string {
+	if tab == "" || strings.EqualFold(tab, project) {
+		return title
+	}
+	if title == project || strings.EqualFold(tab, title) {
+		return tab
+	}
+	return tab + " · " + title
+}
+
 // refreshBlock re-reads one pane. It reports whether the pane holds an agent.
-func (h *Hub) refreshBlock(session, sessionLabel, block string, procs processSnapshot) bool {
+func (h *Hub) refreshBlock(s rexSession, b rexBlock, procs processSnapshot) bool {
+	session, block := s.ID, b.ID
 	id := agentID(block)
 	proc, perr := h.rex.process(session, block)
 	recs, _ := h.rex.status(session, block)
@@ -264,8 +279,11 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string, procs processSna
 
 	n := prev
 	n.Kind, n.Session, n.Cwd, n.pid = kind, session, proc.Cwd, proc.PID
-	if sessionLabel != "" {
-		n.SessionLabel = sessionLabel
+	// Pane-only events carry IDs. A full session view supplies the labels,
+	// including an empty name when the user clears a tab's label.
+	if b.Window != "" {
+		n.SessionLabel = s.Label
+		n.tab = b.tabName()
 	}
 	n.Project = filepath.Base(proc.Cwd)
 	title := strings.TrimSpace(titleJunk.ReplaceAllString(h.rex.title(session, block), ""))
@@ -273,7 +291,6 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string, procs processSna
 	if title == "" || title == "Claude Code" || title == "codex" || shellTitle.MatchString(title) {
 		title = n.Project
 	}
-	n.Title = title
 
 	n.State, n.Need, n.Workers, n.msg = "idle", "", nil, ""
 	msg := ""
@@ -337,11 +354,12 @@ func (h *Hub) refreshBlock(session, sessionLabel, block string, procs processSna
 		n.tr = newTranscript(kind, path)
 	}
 	// Antigravity sets no terminal title, but it names its conversations.
-	if kind == "agy" && n.Title == n.Project && n.tr != nil {
+	if kind == "agy" && title == n.Project && n.tr != nil {
 		if t := agyTitle(h.home, n.tr.Path); t != "" {
-			n.Title = t
+			title = t
 		}
 	}
+	n.Title = agentTitle(n.tab, title, n.Project)
 
 	switch n.State {
 	case "working":

@@ -80,6 +80,16 @@ type rexBlock struct {
 	ID, Window, WindowLabel, Creator string
 }
 
+// Rex labels an unnamed tab "Window " followed by the last eight
+// characters of its window ID. A rename can also restore that default.
+func (b rexBlock) tabName() string {
+	label := strings.TrimSpace(b.WindowLabel)
+	if suffix, ok := strings.CutPrefix(label, "Window "); ok && len(suffix) == 8 && strings.HasSuffix(b.Window, suffix) {
+		return ""
+	}
+	return label
+}
+
 func (r *Rex) blocks(session string) ([]rexBlock, error) {
 	var v struct {
 		Windows []struct {

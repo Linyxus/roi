@@ -450,6 +450,10 @@ async function loadAgents() {
     LS.set('roi:agents', { agents: S.agents, host: S.host });
   } catch (_) { S.online = false; }
   if (S.view?.name === 'inbox') renderInbox();
+  if (S.view?.name === 'term') {
+    const agent = S.agents.find((a) => a.id === S.view.id);
+    if (agent) $app.querySelector('.termview .ttl').textContent = agent.title;
+  }
 }
 // One stream from the Mac. It says when the list changed, and carries each
 // change to the open session as it happens.
